@@ -169,12 +169,15 @@ def _save_fcm_token(user: User, fcm_token: str | None) -> None:
         user.fcm_token = fcm_token
 
 
-def _issue_and_deliver_otp(phone: str, purpose: str) -> tuple[str, int, str]:
+def _issue_and_deliver_otp(request: Request, phone: str, purpose: str) -> tuple[str, int, str]:
     """Issues an OTP and pushes {appName, phoneNumber, otp} to the one fixed
     relay device, which sends the real SMS via its own SIM. Returns
     (otpSessionId, resendCooldownSeconds, deliveryMessage). Falls back to a
-    server-log-only message if no relay device is configured (local dev)."""
+    server-log-only message if no relay device is configured (local dev).
+    Rate-limited per number and per IP, since every send costs a real SMS."""
+    ratelimit.check_otp_send_allowed(request, phone)
     session_id, cooldown, code = otp_service.issue_otp(phone, purpose=purpose)
+    ratelimit.record_otp_send(request, phone)
     if firebase_service.otp_relay_configured():
         firebase_service.send_otp_to_relay(phone, code)
         return session_id, cooldown, "OTP sent"
@@ -205,17 +208,17 @@ def app_login_with_phone_token(payload: PhoneTokenLoginRequest, db: Session = De
 
 
 @router.post("/auth/register/send-otp")
-def send_register_otp(payload: SendRegisterOtpRequest):
-    session_id, cooldown, message = _issue_and_deliver_otp(payload.phone, "register")
+def send_register_otp(payload: SendRegisterOtpRequest, request: Request):
+    session_id, cooldown, message = _issue_and_deliver_otp(request, payload.phone, "register")
     return _ok({"otpSessionId": session_id, "resendCooldownSeconds": cooldown}, message=message)
 
 
 @router.post("/auth/login/send-otp")
-def send_login_otp(payload: SendLoginOtpRequest, db: Session = Depends(get_db)):
+def send_login_otp(payload: SendLoginOtpRequest, request: Request, db: Session = Depends(get_db)):
     user = db.query(User).filter(User.phone == firebase_service.normalize_phone(payload.phoneNumber)).first()
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No account found for this phone number")
-    session_id, cooldown, message = _issue_and_deliver_otp(user.phone, "login")
+    session_id, cooldown, message = _issue_and_deliver_otp(request, user.phone, "login")
     return _ok({"otpSessionId": session_id, "resendCooldownSeconds": cooldown}, message=message)
 
 
@@ -253,11 +256,11 @@ def app_register(payload: AppRegisterRequest, db: Session = Depends(get_db)):
 
 
 @router.post("/auth/forgot-password/request-otp")
-def forgot_password_request_otp(payload: ForgotPasswordRequestOtp, db: Session = Depends(get_db)):
+def forgot_password_request_otp(payload: ForgotPasswordRequestOtp, request: Request, db: Session = Depends(get_db)):
     user = db.query(User).filter(User.phone == payload.phone).first()
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No account found for this phone number")
-    session_id, cooldown, message = _issue_and_deliver_otp(payload.phone, "reset")
+    session_id, cooldown, message = _issue_and_deliver_otp(request, payload.phone, "reset")
     return _ok({"otpSessionId": session_id, "resendCooldownSeconds": cooldown}, message=message)
 
 
